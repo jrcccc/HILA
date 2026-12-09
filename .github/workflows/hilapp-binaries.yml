@@ -40,7 +40,7 @@ env:
   RELEASE_TAG: hilapp-binaries
   KEEP_VERSIONS: 30
   # oldest macOS the darwin binary runs on; Homebrew bottles of the runner are built for it
-  MACOSX_DEPLOYMENT_TARGET: '14.0'
+  MACOSX_DEPLOYMENT_TARGET: '15.0'
 
 jobs:
   build:
@@ -53,7 +53,7 @@ jobs:
           - platform: linux-aarch64
             runner: ubuntu-24.04-arm
           - platform: darwin-arm64
-            runner: macos-14
+            runner: macos-15
             # new: a failing macOS build does not stop the release of the Linux binaries
             experimental: true
     runs-on: ${{ matrix.runner }}
