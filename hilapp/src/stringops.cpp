@@ -250,11 +250,13 @@ std::string remove_class_from_type(const std::string &s) {
 ///  - (static build) the gcc installation whose C++ library (libstdc++) is used:
 ///    --gcc-install-dir=<dir>.  Clang then adds the libstdc++ and libc include
 ///    dirs itself, as system include dirs.
+///  - (macOS) the SDK, which has the C and C++ (libc++) headers: -isysroot <sdk>.
 /// gcc's own builtin header dir (<gcc-install-dir>/include) is not used: those
 /// headers are gcc specific.
 /////////////////////////////////////////////////////////////////////////////////////
 
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include "llvm/Config/llvm-config.h"
 #include "llvm/Support/FileSystem.h"
@@ -353,9 +355,31 @@ void add_resource_dir(const char *argv0, std::vector<const char *> &av) {
 #endif
 }
 
+#ifdef __APPLE__
+/// macOS: the C and C++ (libc++) system headers are in the SDK, which clang does not find
+/// by itself.  Unless a sysroot is given on the command line or with $SDKROOT (which clang
+/// reads), add -isysroot <sdk> with the SDK of the active developer tools.
+void add_macos_sysroot(const std::vector<const char *> &av) {
+    if (has_arg_prefix(av, "-isysroot") || has_arg_prefix(av, "--sysroot"))
+        return;
+    const char *env = getenv("SDKROOT");
+    if (env != nullptr && env[0] != 0)
+        return;
+
+    std::string sdk = first_output_line("xcrun --show-sdk-path 2>/dev/null");
+    if (sdk.empty() || !llvm::sys::fs::exists(sdk + "/usr/include/stdio.h")) {
+        std::cerr << "hilapp WARNING: macOS SDK not found with 'xcrun --show-sdk-path'.\n"
+                  << "  Install the command line tools (xcode-select --install), or set "
+                     "SDKROOT\n";
+        return;
+    }
+    add_arg("-isysroot" + sdk);
+}
+#endif
+
 } // namespace
 
-#ifdef USE_COMPILER_INCLUDES
+#if defined(USE_COMPILER_INCLUDES) && !defined(__APPLE__)
 
 /// Static build: hilapp uses the C++ standard library (libstdc++) of the gcc installation
 /// of the compiler given with --get-includes-with=<compiler>, by default the newest g++-N
@@ -437,7 +461,7 @@ std::string add_gcc_installation(std::vector<const char *> &av) {
     return compiler;
 }
 
-#endif // USE_COMPILER_INCLUDES
+#endif // USE_COMPILER_INCLUDES && !__APPLE__
 
 // Check if the cmdline has -I<include> or -D<define> -
 // arguments and move these after -- if that exists on the command line.
@@ -503,8 +527,11 @@ std::string handle_cmdline_args(int argc, const char **argv, std::vector<const c
     }
 
     std::string compiler;
-#ifdef USE_COMPILER_INCLUDES
+#if defined(USE_COMPILER_INCLUDES) && !defined(__APPLE__)
     compiler = add_gcc_installation(avvect);
+#endif
+#ifdef __APPLE__
+    add_macos_sysroot(avvect);
 #endif
     add_resource_dir(argv[0], avvect);
     for (auto &a : added_args)

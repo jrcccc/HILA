@@ -5,8 +5,10 @@
 # needs to hilapp/include.
 #
 # Binaries are built by the GitHub workflow .github/workflows/hilapp-binaries.yml for
-# Linux x86_64 and aarch64, for each change of hilapp/ on the main branch, and kept in the
-# release "hilapp-binaries".  A binary is identified by  hilapp-s<signature>-<tree>, where
+# Linux x86_64 and aarch64 and macOS arm64 (Apple Silicon), for each change of hilapp/ on
+# the main branch, and kept in the release "hilapp-binaries".  On macOS the llvm/clang
+# libraries are linked statically, and hilapp needs the command line tools (xcode-select
+# --install) for the system headers.  A binary is identified by  hilapp-s<signature>-<tree>, where
 # <signature> is HILA_SIGNATURE_NUMBER and <tree> the git tree hash of the hilapp/
 # directory.  Thus the binary corresponds exactly to the checked-out hilapp source.
 #
@@ -61,10 +63,11 @@ hilapp_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 hila_dir="$(dirname "${hilapp_dir}")"
 bin_dir="${hilapp_dir}/bin"
 
-# architecture
+# platform (os-architecture) of the binary
 case "$(uname -s)-$(uname -m)" in
-Linux-x86_64 | Linux-amd64) arch=x86_64 ;;
-Linux-aarch64 | Linux-arm64) arch=aarch64 ;;
+Linux-x86_64 | Linux-amd64) platform=linux-x86_64 ;;
+Linux-aarch64 | Linux-arm64) platform=linux-aarch64 ;;
+Darwin-arm64) platform=darwin-arm64 ;;
 *) error "no prebuilt hilapp for $(uname -s) $(uname -m), build it from source (see hilapp/Makefile)" ;;
 esac
 
@@ -110,7 +113,7 @@ trap 'rm -rf "${tmp}"' EXIT
 
 download() {
     # $1 = version; returns non-zero if the binary does not exist
-    asset="$1-linux-${arch}.tar.gz"
+    asset="$1-${platform}.tar.gz"
     local url="${download_url}/${asset}"
     fetch "${url}" "${tmp}/${asset}" 2> /dev/null && fetch "${url}.sha256" "${tmp}/${asset}.sha256"
 }
@@ -126,7 +129,7 @@ if up_to_date "${version}"; then
     exit 0
 fi
 
-echo "Downloading ${version} for linux-${arch} from ${download_url}"
+echo "Downloading ${version} for ${platform} from ${download_url}"
 
 if ! download "${version}"; then
     if [ "${compatible}" = 0 ]; then
@@ -180,4 +183,8 @@ chmod g=u "${bin_dir}/hilapp" "${release_file}"
 [ -d "${hilapp_dir}/include" ] && chmod -R g=u "${hilapp_dir}/include"
 
 echo "Installed ${bin_dir}/hilapp (${version})"
+if [ "${platform}" = darwin-arm64 ] && ! xcrun --show-sdk-path > /dev/null 2>&1; then
+    echo "get_hilapp.sh: WARNING: macOS SDK not found; hilapp needs it for the system headers." >&2
+    echo "  Install the command line tools with: xcode-select --install" >&2
+fi
 sed 's/^/    /' "${tmp}/x/BUILD_INFO"

@@ -1,8 +1,10 @@
 name: Build prebuilt hilapp binaries
 
-# Builds statically linked hilapp binaries for x86_64 and aarch64 Linux and uploads them
-# to a single rolling GitHub release (tag hilapp-binaries).  Users install them with
-# hilapp/get_hilapp.sh.
+# Builds statically linked hilapp binaries for x86_64 and aarch64 Linux and arm64 macOS and
+# uploads them to a single rolling GitHub release (tag hilapp-binaries).  Users install them
+# with hilapp/get_hilapp.sh.  On macOS only the llvm/clang libraries (and zstd) are linked
+# statically: the binary uses the system's libc++ and libSystem, and finds the SDK headers
+# with xcrun at run time.
 #
 # The tarball contains the binary and clang's builtin headers (include/, installed to
 # hilapp/include).
@@ -10,7 +12,9 @@ name: Build prebuilt hilapp binaries
 # Each hilapp source version is identified by  hilapp-s<signature>-<tree>  where <signature>
 # is HILA_SIGNATURE_NUMBER in libraries/hila_signatures.h and <tree> is the git tree hash of
 # the hilapp/ directory (git rev-parse --short=12 HEAD:hilapp).  Release assets:
-#   hilapp-s<sig>-<tree>-linux-<arch>.tar.gz (+ .sha256)  binary for exactly this source
+#   hilapp-s<sig>-<tree>-<platform>.tar.gz (+ .sha256)    binary for exactly this source,
+#                                                         platform linux-x86_64,
+#                                                         linux-aarch64 or darwin-arm64
 #   hilapp-s<sig>-latest.txt                              newest version with signature <sig>
 # Only the newest KEEP_VERSIONS versions are kept.
 
@@ -35,6 +39,8 @@ env:
   LLVM_VERSION: 18
   RELEASE_TAG: hilapp-binaries
   KEEP_VERSIONS: 30
+  # oldest macOS the darwin binary runs on; Homebrew bottles of the runner are built for it
+  MACOSX_DEPLOYMENT_TARGET: '14.0'
 
 jobs:
   build:
@@ -42,11 +48,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - arch: x86_64
+          - platform: linux-x86_64
             runner: ubuntu-24.04
-          - arch: aarch64
+          - platform: linux-aarch64
             runner: ubuntu-24.04-arm
+          - platform: darwin-arm64
+            runner: macos-14
+            # new: a failing macOS build does not stop the release of the Linux binaries
+            experimental: true
     runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.experimental == true }}
     outputs:
       version: ${{ steps.version.outputs.version }}
       sig: ${{ steps.version.outputs.sig }}
@@ -54,13 +65,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install LLVM/Clang development packages and test dependencies
+      - name: Install LLVM/Clang development packages and test dependencies (Linux)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             llvm-${LLVM_VERSION}-dev libclang-${LLVM_VERSION}-dev clang-${LLVM_VERSION} libpolly-${LLVM_VERSION}-dev \
             zlib1g-dev libzstd-dev libxml2-dev libncurses-dev \
             g++ make libopenmpi-dev openmpi-bin libfftw3-dev
+          echo "LLVM_CONFIG=llvm-config-${LLVM_VERSION}" >> "$GITHUB_ENV"
+          echo "MAKE_LLVM=LLVM_VERSION=${LLVM_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install LLVM/Clang and test dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm@${LLVM_VERSION} zstd open-mpi fftw
+          llvm_bin="$(brew --prefix llvm@${LLVM_VERSION})/bin"
+          # keg-only: hilapp/Makefile uses the llvm-config found along PATH
+          echo "${llvm_bin}" >> "$GITHUB_PATH"
+          echo "LLVM_CONFIG=${llvm_bin}/llvm-config" >> "$GITHUB_ENV"
+          echo "MAKE_LLVM=" >> "$GITHUB_ENV"
+          xcrun --show-sdk-path
 
       - name: Source version
         id: version
@@ -74,7 +99,7 @@ jobs:
       - name: Build statically linked hilapp
         run: |
           # on failure, show the error lines as annotations on the run summary page
-          if ! make -C hilapp -j4 static LLVM_VERSION=${LLVM_VERSION} > build.log 2>&1; then
+          if ! make -C hilapp -j4 static ${MAKE_LLVM} > build.log 2>&1; then
             cat build.log
             grep -E -i 'error|undefined|cannot find|not found' build.log | head -20 | sed 's/^/::error::/'
             exit 1
@@ -92,12 +117,27 @@ jobs:
           cat paths.txt
           grep -qx "    -resource-dir=${PWD}/hilapp" paths.txt ||
             { echo "::error::hilapp does not use the headers in hilapp/include"; exit 1; }
+          if [ "${RUNNER_OS}" = macOS ]; then
+            grep -q "^    -isysroot/" paths.txt ||
+              { echo "::error::hilapp does not find the macOS SDK"; exit 1; }
+            # the binary may only use libraries that are part of macOS
+            otool -L hilapp/bin/hilapp
+            if otool -L hilapp/bin/hilapp | tail -n +2 | grep -v -E '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
+              echo "::error::hilapp links to libraries that are not part of macOS"
+              exit 1
+            fi
+          fi
 
       - name: Test - build and run hila_healthcheck with the binary
         run: |
           cd applications/hila_healthcheck
-          # vanilla target uses -mavx2, override for portability (and aarch64)
-          if ! make -j4 CXXFLAGS="-x c++ --std=c++17 -fno-rtti -O2" > build.log 2>&1; then
+          if [ "${RUNNER_OS}" = macOS ]; then
+            make_opts=(ARCH=macos-brew)
+          else
+            # vanilla target uses -mavx2, override for portability (and aarch64)
+            make_opts=(CXXFLAGS="-x c++ --std=c++17 -fno-rtti -O2")
+          fi
+          if ! make -j4 "${make_opts[@]}" > build.log 2>&1; then
             cat build.log
             grep -E -i 'error|undefined' build.log | head -20 | sed 's/^/::error::/'
             exit 1
@@ -121,21 +161,24 @@ jobs:
           {
             echo "version: ${{ steps.version.outputs.version }}"
             echo "commit: ${GITHUB_SHA}"
-            echo "arch: ${{ matrix.arch }}"
-            echo "llvm: $(llvm-config-${LLVM_VERSION} --version)"
+            echo "platform: ${{ matrix.platform }}"
+            echo "llvm: $(${LLVM_CONFIG} --version)"
+            if [ "${RUNNER_OS}" = macOS ]; then
+              echo "macos: ${MACOSX_DEPLOYMENT_TARGET} or newer (built on $(sw_vers -productVersion))"
+            fi
             echo "built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } > pkg/BUILD_INFO
-          name=${{ steps.version.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
+          name=${{ steps.version.outputs.version }}-${{ matrix.platform }}.tar.gz
           tar -C pkg -czf ${name} hilapp include BUILD_INFO
-          sha256sum ${name} > ${name}.sha256
+          shasum -a 256 ${name} > ${name}.sha256
           cat ${name}.sha256
 
       - uses: actions/upload-artifact@v4
         with:
-          name: hilapp-${{ matrix.arch }}
+          name: hilapp-${{ matrix.platform }}
           path: |
-            hilapp-s*-linux-${{ matrix.arch }}.tar.gz
-            hilapp-s*-linux-${{ matrix.arch }}.tar.gz.sha256
+            hilapp-s*-${{ matrix.platform }}.tar.gz
+            hilapp-s*-${{ matrix.platform }}.tar.gz.sha256
 
   release:
     needs: build
@@ -160,7 +203,7 @@ jobs:
           if ! gh release view "${RELEASE_TAG}" > /dev/null 2>&1; then
             gh release create "${RELEASE_TAG}" --target "${GITHUB_SHA}" --latest=false \
               --title "Prebuilt hilapp binaries" \
-              --notes "Statically linked hilapp for Linux x86_64 and aarch64, updated automatically for each hilapp change on the main branch.  Install with hilapp/get_hilapp.sh, which picks the binary matching the checked-out source."
+              --notes "Statically linked hilapp for Linux x86_64 and aarch64 and macOS arm64, updated automatically for each hilapp change on the main branch.  Install with hilapp/get_hilapp.sh, which picks the binary matching the checked-out source."
           fi
           # binaries first, then the latest pointer
           gh release upload "${RELEASE_TAG}" dist/*.tar.gz dist/*.sha256 --clobber
@@ -177,8 +220,8 @@ jobs:
             sort -r | tail -n +$((KEEP_VERSIONS + 1)) | while read -r _ name; do
               v=${name%-linux-x86_64.tar.gz}
               echo "Removing ${v}"
-              for a in x86_64 aarch64; do
-                for f in "${v}-linux-${a}.tar.gz" "${v}-linux-${a}.tar.gz.sha256"; do
+              for p in linux-x86_64 linux-aarch64 darwin-arm64; do
+                for f in "${v}-${p}.tar.gz" "${v}-${p}.tar.gz.sha256"; do
                   gh release delete-asset "${RELEASE_TAG}" "${f}" --yes || true
                 done
               done

@@ -10,7 +10,9 @@
 #%    make static      - build a statically compiled hilapp.  This can
 #%                       be copied to systems without llvm/clang libraries
 #%                       (assuming architectures are binary compatible),
-#%                       together with directory hilapp/include
+#%                       together with directory hilapp/include.
+#%                       On macOS the llvm/clang libraries (and zstd) are linked
+#%                       statically, the system libraries (libc++ etc.) dynamically
 #%    make clean       - clean up
 #%    make [..] LLVM_VERSION=N   - build using llvm version 
 #%                       (assumes llvm-config-N exists)
@@ -37,6 +39,8 @@
 # - use latest 'llvm-config-NN' if found in PATH
 
 
+
+UNAME_S := $(shell uname -s)
 
 # First, let's find out what distro we have
 DISTRO := $(shell cat /etc/*-release 2>/dev/null | grep -iE "^(ID=)" | cut -f2 -d"=")
@@ -183,23 +187,40 @@ else
 # for static building of hilapp. The first conditional directive remove this unwanted shared object file
 # by extended regex. In fact, this pattern will match and remove all *so lib
 
-  ifeq ($(DISTRO), debian)
+  ifeq ($(UNAME_S),Darwin)
+  # macOS has no static system libraries (-static does not work).  Link the llvm/clang
+  # libraries and zstd statically; libc++, libSystem, libz and libxml2 are part of macOS.
+  # zstd is not, and the linker would prefer its dylib: give the static archive by path.
+  ZSTD_STATIC := $(firstword $(wildcard $(shell brew --prefix zstd 2>/dev/null)/lib/libzstd.a \
+                                        /opt/local/lib/libzstd.a))
+  ifneq ($(ZSTD_STATIC),)
+  LLVM_LDFLAGS := `$(LLVM_BIN_PATH)/llvm-config --ldflags --link-static --libs --system-libs \
+                   | sed 's|-lzstd|$(ZSTD_STATIC)|'`
+  else
+  $(warning libzstd.a not found, hilapp will need the zstd dylib)
+  LLVM_LDFLAGS := `$(LLVM_BIN_PATH)/llvm-config --ldflags --link-static --libs --system-libs`
+  endif
+  STATIC := -DUSE_COMPILER_INCLUDES
+
+  else ifeq ($(DISTRO), debian)
   LLVM_LDFLAGS := `$(LLVM_BIN_PATH)/llvm-config --ldflags --link-static --libs --system-libs \
                    | sed -E 's/[(\/)[:alpha:][:digit:]_-]+\.(so)//'`
+  STATIC := -static -DUSE_COMPILER_INCLUDES
   else
 
   LLVM_LDFLAGS := `$(LLVM_BIN_PATH)/llvm-config --ldflags --link-static --libs --system-libs`
+  STATIC := -static -DUSE_COMPILER_INCLUDES
   endif
-
-STATIC := -static -DUSE_COMPILER_INCLUDES
 
 # and target "static" depends only on hilapp
 static:  $(BUILDDIR)/hilapp ; @:
 
 $(info --------------------------------------------------------------)
 $(info Building statically linked program, portable )
+ifneq ($(UNAME_S),Darwin)
 $(info NOTE: compilation will give warnings about possible glibc incompatibility)
 $(info issues when calling 'getpwnam' and 'getpwuid'. This seems to be harmless.)
+endif
 $(info --------------------------------------------------------------)
 
 
@@ -227,7 +248,6 @@ endif
 # resolves symbols across all archives regardless of order, so the group
 # flags are only added on non-Darwin systems.
 
-UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
   LINK_GROUP_START :=
   LINK_GROUP_END :=

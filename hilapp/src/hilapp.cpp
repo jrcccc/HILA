@@ -1274,7 +1274,7 @@ int main(int argc, const char **argv) {
                 llvm::errs() << "    " << p + 2 << '\n';
         }
         for (const char *p : av) {
-            if (p && (strncmp(p, "-resource-dir", 13) == 0 ||
+            if (p && (strncmp(p, "-resource-dir", 13) == 0 || strncmp(p, "-isysroot", 9) == 0 ||
                       strncmp(p, "--gcc-install-dir", 17) == 0 ||
                       strncmp(p, "--gcc-toolchain", 15) == 0))
                 llvm::errs() << "    " << p << '\n';
